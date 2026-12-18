@@ -13,6 +13,7 @@ on:
       - ".claude-plugin/**"
       - "skills/**"
       - "evals/**"
+      - ".github/workflows/skill-ci.yml"
   workflow_dispatch:
 
 permissions:
@@ -57,7 +58,7 @@ jobs:
           ANTHROPIC_MODEL: ${{ vars.CLAUDE_MODEL || 'claude-sonnet-5-5' }}
         run: |
           set -o pipefail
-          claude plugin eval . --runs 1 2>&1 | tee eval-output.log
+          claude plugin eval . --runs 1 --trust-plugin 2>&1 | tee eval-output.log
 
       - name: Publish ablation summary & enforce score gate
         if: always()
@@ -139,8 +140,6 @@ jobs:
 
       - name: Set up Cloud SDK
         uses: google-github-actions/setup-gcloud@v2
-        with:
-          install_components: "alpha"
 
       - name: Package skill bundle & upload candidate revision (live traffic untouched)
         id: upload
@@ -154,23 +153,24 @@ jobs:
 
           SKILL_RESOURCE="private-${SKILL_NAME}"
           # Create skill with ENABLED_BLOCKING if first publish; otherwise add a new candidate revision
-          if gcloud alpha agent-registry skills describe "${SKILL_RESOURCE}" \
+          if gcloud agent-registry skills describe "${SKILL_RESOURCE}" \
               --project="${WORKLOAD_PROJECT_ID}" \
               --location="${REGISTRY_LOCATION}" >/dev/null 2>&1; then
-            gcloud alpha agent-registry skills revisions create "${REV_ID}" \
+            gcloud agent-registry skills revisions create "${REV_ID}" \
               --skill="${SKILL_RESOURCE}" \
               --project="${WORKLOAD_PROJECT_ID}" \
               --location="${REGISTRY_LOCATION}" \
-              --source="${BUNDLE}"
+              --payload="${BUNDLE}"
             echo "is_new=false" >> "$GITHUB_OUTPUT"
           else
-            gcloud alpha agent-registry skills create "${SKILL_NAME}" \
+            gcloud agent-registry skills create "${SKILL_NAME}" \
               --project="${WORKLOAD_PROJECT_ID}" \
               --location="${REGISTRY_LOCATION}" \
               --display-name="Cloud Run Ambient Networking & Express Links" \
-              --source="${BUNDLE}" \
-              --scanning-policy=ENABLED_BLOCKING
-            REV_ID="$(gcloud alpha agent-registry skills describe "${SKILL_RESOURCE}" \
+              --payload="${BUNDLE}" \
+              --scanning-policy=enabled-blocking \
+              --target-state=active
+            REV_ID="$(gcloud agent-registry skills describe "${SKILL_RESOURCE}" \
               --project="${WORKLOAD_PROJECT_ID}" \
               --location="${REGISTRY_LOCATION}" \
               --format='value(defaultRevision)' | awk -F/ '{print $NF}')"
@@ -217,9 +217,10 @@ jobs:
           REV_ID: ${{ steps.upload.outputs.rev_id }}
           SKILL_RESOURCE: ${{ steps.upload.outputs.skill_resource }}
         run: |
-          gcloud alpha agent-registry skills update "${SKILL_RESOURCE}" \
+          gcloud agent-registry skills update "${SKILL_RESOURCE}" \
             --project="${WORKLOAD_PROJECT_ID}" \
             --location="${REGISTRY_LOCATION}" \
-            --default-revision="${REV_ID}"
+            --default-revision="projects/${WORKLOAD_PROJECT_ID}/locations/${REGISTRY_LOCATION}/skills/${SKILL_RESOURCE}/revisions/${REV_ID}" \
+            --target-state=active
           echo "### Promoted \`${REV_ID}\` to \`defaultRevision\`" >> "$GITHUB_STEP_SUMMARY"
           echo "Live Cloud Run agents serving via \`skill-mcp-server\` will hot-swap on the very next request with zero container redeploy." >> "$GITHUB_STEP_SUMMARY"
