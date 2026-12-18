@@ -1,0 +1,48 @@
+schema_version: "1.1"
+name: create-express-link
+description: Verifies exact Nov 2026 gcloud commands for Ambient Networking global scope, required silent-failure SA roles, Express Link creation with --matches-hostname, and full status describe syntax.
+execution:
+  max_turns: 4
+  timeout_seconds: 120
+  allowed_tools: [Read, Glob, Grep, Skill]
+graders:
+  - name: skill-fired
+    type: tool_used
+    tool: Skill
+    input_match: '"skill"\s*:\s*"(?:[\w-]+:)?cloud-run-ambient-express-links"'
+    min: 1
+  - name: global-ambient-scope
+    type: regex
+    target: last_message
+    pattern: "--ambient-scope=global"
+    match: contains
+  - name: trafficdirector-client-role
+    type: regex
+    target: last_message
+    pattern: "roles/trafficdirector\\.client"
+    match: contains
+  - name: cloudtrace-agent-role
+    type: regex
+    target: last_message
+    pattern: "roles/cloudtrace\\.agent"
+    match: contains
+  - name: express-links-create-cmd
+    type: regex
+    target: last_message
+    pattern: "gcloud beta network-services express-links create"
+    match: contains
+  - name: global-location-flag
+    type: regex
+    target: last_message
+    pattern: "--location=global"
+    match: contains
+  - name: matches-hostname-flag
+    type: regex
+    target: last_message
+    pattern: "--matches-hostname"
+    match: contains
+  - name: full-status-view-syntax
+    type: regex
+    target: last_message
+    pattern: "view=EXPRESS_LINK_VIEW_FULL#"
+    match: contains

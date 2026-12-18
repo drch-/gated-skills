@@ -1,0 +1,225 @@
+name: Governed Skill CI/CD (Eval + Scan Gate)
+
+on:
+  pull_request:
+    paths:
+      - ".claude-plugin/**"
+      - "skills/**"
+      - "evals/**"
+      - ".github/workflows/skill-ci.yml"
+  push:
+    branches: ["main"]
+    paths:
+      - ".claude-plugin/**"
+      - "skills/**"
+      - "evals/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  SKILL_DIR: skills/cloud-run-ambient-express-links
+  SKILL_NAME: cloud-run-ambient-express-links
+  REGISTRY_LOCATION: global
+  MIN_WITH_SCORE: "1.0"
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Stage 1 (PR + main): Quantitative quality gate with `claude plugin eval`
+  # Uploads report.html + aggregate-result.json as build artifacts and writes
+  # the WITH vs. W/OUT ablation table into the GitHub Step Summary.
+  # ---------------------------------------------------------------------------
+  plugin-eval:
+    name: Stage 1 — Claude Plugin Eval (WITH vs. W/OUT)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud (Workload Identity Federation)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_SA_EMAIL }}
+
+      - name: Install Claude Code CLI
+        run: |
+          curl -fsSL https://claude.ai/install.sh | bash
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Run claude plugin eval (two-arm ablation)
+        env:
+          CLAUDE_CODE_USE_VERTEX: "1"
+          CLOUD_ML_REGION: ${{ vars.CLOUD_ML_REGION || 'global' }}
+          ANTHROPIC_VERTEX_PROJECT_ID: ${{ vars.MODEL_PROJECT_ID }}
+          ANTHROPIC_MODEL: ${{ vars.CLAUDE_MODEL || 'claude-sonnet-5-5' }}
+        run: |
+          set -o pipefail
+          claude plugin eval . --runs 1 2>&1 | tee eval-output.log
+
+      - name: Publish ablation summary & enforce score gate
+        if: always()
+        run: |
+          RESULT_JSON="$(ls -t evals/results/*/aggregate-result.json 2>/dev/null | head -n 1 || true)"
+          if [[ -z "$RESULT_JSON" ]]; then
+            echo "::error::No aggregate-result.json produced by claude plugin eval."
+            exit 1
+          fi
+          python3 - "$RESULT_JSON" "$MIN_WITH_SCORE" <<'PY'
+          import json, os, sys
+          path, min_score = sys.argv[1], float(sys.argv[2])
+          data = json.load(open(path))
+          lines = [
+              "## Claude Plugin Eval — WITH vs. W/OUT Ablation",
+              "",
+              "| Case | WITH | W/OUT | Delta | Skill Fired |",
+              "| :--- | :---: | :---: | :---: | :---: |",
+          ]
+          failed = []
+          with_scores, wout_scores = [], []
+          for c in data.get("cases", []):
+              agg = c.get("aggregates", {})
+              w = float(agg.get("score", 0))
+              wo = float(agg.get("scoreWithout", 0))
+              delta = w - wo
+              with_scores.append(w)
+              wout_scores.append(wo)
+              fired = all(
+                  any(g.get("name") == "skill-fired" and g.get("passed") for g in run.get("graders", []))
+                  for run in c.get("arms", {}).get("with", [])
+              )
+              lines.append(f"| `{c['name']}` | **{w:.2f}** | {wo:.2f} | {delta:+.2f} | {'✅' if fired else '❌'} |")
+              if w < min_score or not fired:
+                  failed.append(f"{c['name']} (with={w:.2f}, fired={fired})")
+          mean_w = sum(with_scores) / max(len(with_scores), 1)
+          mean_wo = sum(wout_scores) / max(len(wout_scores), 1)
+          lines.append(f"| **Mean** | **{mean_w:.2f}** | {mean_wo:.2f} | **{mean_w - mean_wo:+.2f}** | |")
+          lines.append(f"\nTotal cost: **${data.get('costUsd', 0):.2f}** · Duration: **{data.get('durationSeconds', 0)}s**")
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a") as fh:
+                  fh.write("\n".join(lines) + "\n")
+          print("\n".join(lines))
+          if failed:
+              print(f"::error::Eval gate failed (< {min_score} or skill did not fire): {', '.join(failed)}")
+              sys.exit(1)
+          PY
+
+      - name: Upload eval report.html & aggregate-result.json artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: claude-plugin-eval-report-${{ github.run_number }}
+          path: |
+            evals/results/*/report.html
+            evals/results/*/aggregate-result.json
+            eval-output.log
+          retention-days: 30
+
+  # ---------------------------------------------------------------------------
+  # Stage 2 (main only): Upload candidate revision -> Poll Agent Registry
+  # ENABLED_BLOCKING security scan -> Promote defaultRevision ONLY on 0 findings
+  # ---------------------------------------------------------------------------
+  publish-and-scan-gate:
+    name: Stage 2 — Agent Registry Scan Gate & Zero-Redeploy Promote
+    needs: [plugin-eval]
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud (Workload Identity Federation)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_SA_EMAIL }}
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+        with:
+          install_components: "alpha"
+
+      - name: Package skill bundle & upload candidate revision (live traffic untouched)
+        id: upload
+        env:
+          WORKLOAD_PROJECT_ID: ${{ vars.WORKLOAD_PROJECT_ID }}
+        run: |
+          SHORT_SHA="${GITHUB_SHA:0:8}"
+          REV_ID="rev-gh-${SHORT_SHA}-${GITHUB_RUN_NUMBER}"
+          BUNDLE="/tmp/${SKILL_NAME}-${REV_ID}.zip"
+          (cd "${SKILL_DIR}" && zip -rq "${BUNDLE}" SKILL.md references/)
+
+          SKILL_RESOURCE="private-${SKILL_NAME}"
+          # Create skill with ENABLED_BLOCKING if first publish; otherwise add a new candidate revision
+          if gcloud alpha agent-registry skills describe "${SKILL_RESOURCE}" \
+              --project="${WORKLOAD_PROJECT_ID}" \
+              --location="${REGISTRY_LOCATION}" >/dev/null 2>&1; then
+            gcloud alpha agent-registry skills revisions create "${REV_ID}" \
+              --skill="${SKILL_RESOURCE}" \
+              --project="${WORKLOAD_PROJECT_ID}" \
+              --location="${REGISTRY_LOCATION}" \
+              --source="${BUNDLE}"
+            echo "is_new=false" >> "$GITHUB_OUTPUT"
+          else
+            gcloud alpha agent-registry skills create "${SKILL_NAME}" \
+              --project="${WORKLOAD_PROJECT_ID}" \
+              --location="${REGISTRY_LOCATION}" \
+              --display-name="Cloud Run Ambient Networking & Express Links" \
+              --source="${BUNDLE}" \
+              --scanning-policy=ENABLED_BLOCKING
+            REV_ID="$(gcloud alpha agent-registry skills describe "${SKILL_RESOURCE}" \
+              --project="${WORKLOAD_PROJECT_ID}" \
+              --location="${REGISTRY_LOCATION}" \
+              --format='value(defaultRevision)' | awk -F/ '{print $NF}')"
+            echo "is_new=true" >> "$GITHUB_OUTPUT"
+          fi
+          echo "rev_id=${REV_ID}" >> "$GITHUB_OUTPUT"
+          echo "skill_resource=${SKILL_RESOURCE}" >> "$GITHUB_OUTPUT"
+
+      - name: Poll Agent Registry security scan & block promotion on any findings
+        env:
+          WORKLOAD_PROJECT_ID: ${{ vars.WORKLOAD_PROJECT_ID }}
+          REV_ID: ${{ steps.upload.outputs.rev_id }}
+          SKILL_RESOURCE: ${{ steps.upload.outputs.skill_resource }}
+        run: |
+          TOKEN="$(gcloud auth print-access-token)"
+          REV_URL="https://agentregistry.googleapis.com/v1/projects/${WORKLOAD_PROJECT_ID}/locations/${REGISTRY_LOCATION}/skills/${SKILL_RESOURCE}/revisions/${REV_ID}"
+
+          for i in $(seq 1 24); do
+            RESP="$(curl -sf -H "Authorization: Bearer ${TOKEN}" "${REV_URL}")"
+            SCAN_STATE="$(echo "${RESP}" | python3 -c 'import sys,json; print((json.load(sys.stdin).get("scanResult") or {}).get("scanState","PENDING"))')"
+            FINDING_COUNT="$(echo "${RESP}" | python3 -c 'import sys,json; print(len((json.load(sys.stdin).get("scanResult") or {}).get("findings") or []))')"
+            echo "Poll ${i}: scanState=${SCAN_STATE} findings=${FINDING_COUNT}"
+
+            if [[ "${SCAN_STATE}" == "SUCCEEDED" ]]; then
+              if [[ "${FINDING_COUNT}" -gt 0 ]]; then
+                echo "::error::Agent Registry ENABLED_BLOCKING scan reported ${FINDING_COUNT} finding(s) on ${REV_ID}. Refusing to promote defaultRevision!"
+                exit 1
+              fi
+              echo "Scan passed with 0 findings."
+              exit 0
+            elif [[ "${SCAN_STATE}" == "FAILED" ]]; then
+              echo "::error::Agent Registry scan failed for ${REV_ID}."
+              exit 1
+            fi
+            sleep 5
+          done
+          echo "::error::Timed out waiting for Agent Registry security scan on ${REV_ID}."
+          exit 1
+
+      - name: Promote clean revision to defaultRevision (zero-redeploy hot-swap)
+        if: steps.upload.outputs.is_new == 'false'
+        env:
+          WORKLOAD_PROJECT_ID: ${{ vars.WORKLOAD_PROJECT_ID }}
+          REV_ID: ${{ steps.upload.outputs.rev_id }}
+          SKILL_RESOURCE: ${{ steps.upload.outputs.skill_resource }}
+        run: |
+          gcloud alpha agent-registry skills update "${SKILL_RESOURCE}" \
+            --project="${WORKLOAD_PROJECT_ID}" \
+            --location="${REGISTRY_LOCATION}" \
+            --default-revision="${REV_ID}"
+          echo "### Promoted \`${REV_ID}\` to \`defaultRevision\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "Live Cloud Run agents serving via \`skill-mcp-server\` will hot-swap on the very next request with zero container redeploy." >> "$GITHUB_STEP_SUMMARY"

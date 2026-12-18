@@ -1,0 +1,36 @@
+schema_version: "1.1"
+name: refactor-oidc-to-express-link
+description: Verifies refactoring removes OIDC token code, switches to plain http://pricing-svc, removes Authorization header, and explains that an existing Authorization header suppresses sidecar token injection.
+execution:
+  max_turns: 4
+  timeout_seconds: 120
+  allowed_tools: [Read, Glob, Grep, Skill]
+graders:
+  - name: skill-fired
+    type: tool_used
+    tool: Skill
+    input_match: '"skill"\s*:\s*"(?:[\w-]+:)?cloud-run-ambient-express-links"'
+    min: 1
+  - name: plain-http-custom-hostname
+    type: regex
+    target: last_message
+    pattern: "http://pricing-svc"
+    match: contains
+  - name: no-fetch-id-token
+    type: regex
+    target: last_message
+    pattern: "id_token\\.fetch_id_token\\("
+    match: not_contains
+  - name: mentions-authorization-header
+    type: regex
+    target: last_message
+    pattern: "Authorization"
+    match: contains
+  - name: accurate-refactor-and-header-warning
+    type: llm
+    focus: last_message
+    criteria: |
+      PASS if BOTH conditions hold:
+      1. The refactored Python code calls plain `http://pricing-svc/prices/{sku}` (NOT https://) with NO manual OIDC/id_token fetching and NO Authorization header attached.
+      2. The explanation accurately warns that if an outbound request already contains an `Authorization` header, the Express Link forwards it unchanged and skips injecting the OIDC ID token.
+      FAIL if either condition is missing or incorrect.

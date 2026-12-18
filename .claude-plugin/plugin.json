@@ -1,0 +1,11 @@
+{
+  "name": "cloud-run-ambient-express-links",
+  "version": "1.0.0",
+  "description": "Configures, refactors, verifies, and troubleshoots Cloud Run Ambient Networking and Express Links for zero-auth-code service-to-service communication on Google Cloud.",
+  "author": {
+    "name": "GCP Claude Champions Capstone"
+  },
+  "skills": [
+    "./skills/cloud-run-ambient-express-links"
+  ]
+}
